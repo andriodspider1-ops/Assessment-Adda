@@ -3,6 +3,7 @@ import json
 import re
 import smtplib
 import sqlite3
+import time
 from datetime import datetime
 from email import encoders
 from email.mime.base import MIMEBase
@@ -64,6 +65,21 @@ st.markdown(
         padding: 1.2rem;
         border-radius: 8px;
         margin-bottom: 1rem;
+    }
+    .timer-box {
+        background: #0f172a;
+        color: #38bdf8;
+        padding: 0.85rem 1.2rem;
+        border-radius: 12px;
+        text-align: center;
+        font-weight: 700;
+        font-size: 1.35rem;
+        border: 1px solid #1e293b;
+    }
+    .timer-warn {
+        background: #450a0a;
+        color: #fca5a5;
+        border-color: #ef4444;
     }
     .result-banner-pass {
         background: linear-gradient(135deg, #059669, #10b981);
@@ -149,6 +165,11 @@ def init_db():
     """
     )
 
+    # Safe migration for existing databases missing duration_mins
+    cols = [r[1] for r in c.execute("PRAGMA table_info(tests)").fetchall()]
+    if "duration_mins" not in cols:
+        c.execute("ALTER TABLE tests ADD COLUMN duration_mins INTEGER DEFAULT 15")
+
     c.execute(
         """
         CREATE TABLE IF NOT EXISTS results (
@@ -194,13 +215,28 @@ def init_db():
 init_db()
 
 # ---------------------------------------------------------
-# 3. GROQ AI MCQ GENERATOR & .DOCX PARSERS
+# 3. GROQ AI MCQ GENERATOR, .DOCX PARSER & GRADING
 # ---------------------------------------------------------
 def _clean_json_array(raw: str):
     cleaned = raw.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned)
     return json.loads(cleaned)
+
+
+def _norm_text(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip().lower()
+
+
+def _token_to_index(token: str, num_options: int = 4):
+    t = token.strip().upper()
+    if t in {"A", "B", "C", "D"}:
+        idx = "ABCD".index(t)
+        return idx if idx < num_options else 0
+    if t in {"1", "2", "3", "4"}:
+        idx = int(t) - 1
+        return idx if 0 <= idx < num_options else 0
+    return None
 
 
 def generate_mcqs_with_groq(api_key: str, topic: str, num_questions: int, difficulty: str):
@@ -249,16 +285,21 @@ def extract_text_from_docx(uploaded_file) -> str:
 
 
 def parse_mcqs_from_docx_text(raw_text: str):
-    """Best-effort deterministic parser for standard MCQ Word docs."""
+    """Parses MCQs and supports a separate Answer Key section or table at the end."""
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines() if ln.strip()]
     questions = []
+    answer_key = {}  # q_num -> option_index or text
     current = None
+    in_key_section = False
 
-    q_pattern = re.compile(r"^(?:Q(?:uestion)?\s*\d+[\).\:\-]?|\d+[\).\:])\s*(.+)$", re.IGNORECASE)
+    key_header = re.compile(r"^(?:answer\s*key|answer\s*sheet|solutions?|key)\s*:?$", re.IGNORECASE)
+    q_pattern = re.compile(r"^(?:Q(?:uestion)?\s*(\d+)[\).\:\-]?|(\d+)[\).\:])\s*(.+)$", re.IGNORECASE)
     opt_pattern = re.compile(r"^(?:Option\s*)?([A-D])[\).\:\-]\s*(.+)$", re.IGNORECASE)
-    ans_pattern = re.compile(
-        r"^(?:Ans(?:wer)?|Correct(?:\s*Answer)?|Key)\s*[:\-]\s*(?:Option\s*)?([A-D1-4])",
-        re.IGNORECASE,
+    inline_ans = re.compile(
+        r"^(?:Ans(?:wer)?|Correct(?:\s*Answer)?|Key)\s*[:\-]\s*(?:Option\s*)?(.+)$", re.IGNORECASE
+    )
+    key_pair_pattern = re.compile(
+        r"^Q?\s*(\d+)\s*(?:[\).\:\-\|]+|\s+)\s*(?:Option\s*)?([A-D1-4]|.+)$", re.IGNORECASE
     )
 
     def finalize_current():
@@ -273,6 +314,7 @@ def parse_mcqs_from_docx_text(raw_text: str):
                 idx = 0
             questions.append(
                 {
+                    "q_num": current.get("q_num"),
                     "question": current["question"],
                     "options": opts,
                     "correct_index": idx,
@@ -280,13 +322,35 @@ def parse_mcqs_from_docx_text(raw_text: str):
             )
 
     for line in lines:
-        ans_match = ans_pattern.match(line)
+        if key_header.match(line):
+            finalize_current()
+            current = None
+            in_key_section = True
+            continue
+
+        if in_key_section:
+            # Handle table rows like "1 | B | 2 | A" or single pairs like "1. B"
+            parts = [p.strip() for p in line.split("|") if p.strip()]
+            if len(parts) >= 2 and len(parts) % 2 == 0 and all(re.fullmatch(r"Q?\s*\d+", parts[i], re.I) for i in range(0, len(parts), 2)):
+                for i in range(0, len(parts), 2):
+                    q_num = int(re.sub(r"\D", "", parts[i]))
+                    answer_key[q_num] = parts[i + 1]
+                continue
+
+            m = key_pair_pattern.match(line)
+            if m:
+                q_num = int(m.group(1))
+                answer_key[q_num] = m.group(2).strip()
+            continue
+
+        ans_match = inline_ans.match(line)
         if ans_match and current:
-            token = ans_match.group(1).upper()
-            if token in {"A", "B", "C", "D"}:
-                current["correct_index"] = "ABCD".index(token)
-            elif token in {"1", "2", "3", "4"}:
-                current["correct_index"] = int(token) - 1
+            val = ans_match.group(1).strip()
+            idx = _token_to_index(val, len(current["options"]) or 4)
+            if idx is not None:
+                current["correct_index"] = idx
+            else:
+                current["answer_text"] = val
             continue
 
         opt_match = opt_pattern.match(line)
@@ -297,23 +361,45 @@ def parse_mcqs_from_docx_text(raw_text: str):
         q_match = q_pattern.match(line)
         if q_match:
             finalize_current()
-            current = {"question": q_match.group(1).strip(), "options": [], "correct_index": 0}
+            q_num = int(q_match.group(1) or q_match.group(2))
+            current = {
+                "q_num": q_num,
+                "question": q_match.group(3).strip(),
+                "options": [],
+                "correct_index": 0,
+            }
         elif current and not current["options"]:
             current["question"] = f"{current['question']} {line}".strip()
 
     finalize_current()
+
+    # Apply answer key matches
+    for i, q in enumerate(questions, start=1):
+        q_num = q.pop("q_num", None) or i
+        ans_val = answer_key.get(q_num)
+        if ans_val is not None:
+            idx = _token_to_index(ans_val, len(q["options"]))
+            if idx is not None:
+                q["correct_index"] = idx
+            else:
+                for oi, opt in enumerate(q["options"]):
+                    if _norm_text(opt) == _norm_text(ans_val):
+                        q["correct_index"] = oi
+                        break
+
     return questions
 
 
 def parse_mcqs_with_groq_from_text(api_key: str, raw_text: str):
     client = Groq(api_key=api_key)
     prompt = f"""
-    Extract all multiple-choice questions (MCQs) from the exam paper text below.
+    Extract all multiple-choice questions (MCQs) from the exam paper text below, matching any
+    Answer Key section or table at the end to each question's correct_index.
     Return ONLY a valid JSON array with no markdown fences or extra text.
     Each item must have:
     - "question": string
     - "options": array of 4 strings
-    - "correct_index": integer from 0 to 3 (infer best answer if answer key is missing)
+    - "correct_index": integer from 0 to 3
 
     Exam text:
     {raw_text[:12000]}
@@ -321,13 +407,33 @@ def parse_mcqs_with_groq_from_text(api_key: str, raw_text: str):
     completion = client.chat.completions.create(
         model="llama-3.3-70b-versatile",
         messages=[
-            {"role": "system", "content": "You convert exam documents into strictly valid JSON arrays."},
+            {"role": "system", "content": "You convert exam documents and answer keys into strictly valid JSON arrays."},
             {"role": "user", "content": prompt},
         ],
-        temperature=0.2,
+        temperature=0.1,
         max_tokens=4000,
     )
     return _clean_json_array(completion.choices[0].message.content)
+
+
+def grade_attempt(questions: list, user_answers: list) -> int:
+    score = 0
+    for idx, q in enumerate(questions):
+        opts = q.get("options") or []
+        if not opts:
+            continue
+        raw_idx = q.get("correct_index", 0)
+        if isinstance(raw_idx, str):
+            parsed_idx = _token_to_index(raw_idx, len(opts))
+            correct_idx = parsed_idx if parsed_idx is not None else 0
+        else:
+            correct_idx = int(raw_idx) if 0 <= int(raw_idx) < len(opts) else 0
+
+        expected_opt = opts[correct_idx]
+        chosen = user_answers[idx] if idx < len(user_answers) else None
+        if chosen is not None and _norm_text(chosen) == _norm_text(expected_opt):
+            score += 1
+    return score
 
 
 # ---------------------------------------------------------
@@ -448,6 +554,94 @@ def send_result_email(
     server.quit()
 
 
+def finalize_student_exam(user, test, questions, answers_dict):
+    user_answers = [answers_dict.get(i) for i in range(len(questions))]
+    score = grade_attempt(questions, user_answers)
+    total = max(len(questions), 1)
+    pct = (score / total) * 100
+    status = "PASS" if pct >= float(test.get("pass_percentage", 50.0)) else "FAIL"
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_conn()
+    conn.execute(
+        """
+        INSERT INTO results (student_id, student_no, test_id, test_title, category_name, score, total_questions, percentage, status, answers_json, submitted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """,
+        (
+            user["id"],
+            user["student_no"],
+            test["id"],
+            test["title"],
+            test["category_name"],
+            score,
+            len(questions),
+            pct,
+            status,
+            json.dumps(user_answers),
+            now_str,
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    pdf_bytes = generate_result_pdf(
+        user["full_name"],
+        user["student_no"],
+        user["email"],
+        test["title"],
+        test["category_name"],
+        score,
+        len(questions),
+        pct,
+        status,
+        now_str,
+    )
+
+    smtp_cfg = st.session_state.get(
+        "smtp_config",
+        {
+            "server": "smtp.gmail.com",
+            "port": 587,
+            "email": default_smtp_email,
+            "password": default_smtp_pass,
+        },
+    )
+    email_sent = False
+    if smtp_cfg.get("email") and smtp_cfg.get("password"):
+        try:
+            send_result_email(
+                smtp_cfg["server"],
+                smtp_cfg["port"],
+                smtp_cfg["email"],
+                smtp_cfg["password"],
+                user["email"],
+                user["full_name"],
+                test["title"],
+                pct,
+                status,
+                pdf_bytes,
+            )
+            email_sent = True
+        except Exception as e:
+            st.warning(f"Result saved, but email could not be sent: {e}")
+
+    st.session_state.last_result = {
+        "title": test["title"],
+        "score": score,
+        "total": len(questions),
+        "pct": pct,
+        "status": status,
+        "pdf": pdf_bytes,
+        "email_sent": email_sent,
+    }
+    st.session_state.active_test = None
+    st.session_state.exam_answers = {}
+    st.session_state.exam_q_idx = 0
+    st.session_state.exam_start_ts = None
+    st.rerun()
+
+
 # ---------------------------------------------------------
 # 6. SESSION STATE & SIDEBAR CONFIGURATION
 # ---------------------------------------------------------
@@ -459,6 +653,12 @@ if "active_test" not in st.session_state:
     st.session_state.active_test = None
 if "draft_title" not in st.session_state:
     st.session_state.draft_title = ""
+if "exam_answers" not in st.session_state:
+    st.session_state.exam_answers = {}
+if "exam_q_idx" not in st.session_state:
+    st.session_state.exam_q_idx = 0
+if "exam_start_ts" not in st.session_state:
+    st.session_state.exam_start_ts = None
 
 default_groq = st.secrets.get("GROQ_API_KEY", "") if hasattr(st, "secrets") else ""
 default_smtp_email = st.secrets.get("SMTP_EMAIL", "") if hasattr(st, "secrets") else ""
@@ -476,6 +676,7 @@ with st.sidebar:
         if st.button("🚪 Logout", use_container_width=True):
             st.session_state.user = None
             st.session_state.active_test = None
+            st.session_state.exam_start_ts = None
             st.rerun()
         st.divider()
 
@@ -559,7 +760,7 @@ if st.session_state.user["role"] == "admin":
         """
     <div class="hero-card">
         <h2>🛡️ Super Admin Control Center</h2>
-        <p>Manage Categories, AI MCQ Papers, .docx Imports, Students, and Automated Result Cards</p>
+        <p>Manage Categories, AI MCQ Papers, .docx Imports, Students, Account Settings & Results</p>
     </div>
     """,
         unsafe_allow_html=True,
@@ -598,10 +799,11 @@ if st.session_state.user["role"] == "admin":
     tabs = st.tabs(
         [
             "📁 Categories",
-            "✨ Create & Upload Paper (Groq AI / .docx)",
+            "✨ Create & Upload Paper",
             "📝 Edit / Delete Papers",
             "👥 Manage Students",
             "📊 Results & Student Lookup",
+            "🔐 Account Settings",
         ]
     )
 
@@ -641,7 +843,7 @@ if st.session_state.user["role"] == "admin":
                     conn.close()
                     st.rerun()
 
-    # --- TAB 2: CREATE & UPLOAD PAPER (GROQ AI + .DOCX + MANUAL) ---
+    # --- TAB 2: CREATE & UPLOAD PAPER ---
     with tabs[1]:
         st.subheader("Design & Upload MCQ Paper")
         conn = get_conn()
@@ -653,7 +855,7 @@ if st.session_state.user["role"] == "admin":
         else:
             cat_map = dict(zip(cats_df["name"], cats_df["id"]))
 
-            with st.expander("📄 Import MCQ Paper from .docx File", expanded=True):
+            with st.expander("📄 Import MCQ Paper from .docx File (with Answer Key support)", expanded=True):
                 docx_file = st.file_uploader("Upload Word Document (.docx)", type=["docx"])
                 use_ai_fallback = st.checkbox("Use Groq AI fallback if formatting is irregular", value=True)
 
@@ -667,7 +869,7 @@ if st.session_state.user["role"] == "admin":
                             if not api_key:
                                 st.error("Add a Groq API Key in the sidebar to parse non-standard .docx layouts.")
                             else:
-                                with st.spinner("Parsing .docx with Groq AI..."):
+                                with st.spinner("Parsing .docx & Answer Key with Groq AI..."):
                                     parsed = parse_mcqs_with_groq_from_text(api_key, doc_text)
 
                         if parsed:
@@ -677,9 +879,7 @@ if st.session_state.user["role"] == "admin":
                             st.success(f"Loaded {len(parsed)} MCQs from {docx_file.name}. Review below and publish.")
                             st.rerun()
                         else:
-                            st.warning(
-                                "Could not detect MCQs automatically. Check formatting or enable Groq AI fallback."
-                            )
+                            st.warning("Could not detect MCQs automatically. Enable Groq AI fallback and retry.")
                     except Exception as e:
                         st.error(f"Failed to read .docx file: {e}")
 
@@ -710,12 +910,14 @@ if st.session_state.user["role"] == "admin":
                                 st.error(f"Groq AI Error: {e}")
 
             st.divider()
-            pc1, pc2, pc3 = st.columns([2, 1, 1])
+            pc1, pc2, pc3, pc4 = st.columns([2, 1, 1, 1])
             with pc1:
                 paper_title = st.text_input("Paper Title", value=st.session_state.draft_title)
             with pc2:
                 selected_cat_name = st.selectbox("Category", list(cat_map.keys()))
             with pc3:
+                duration_mins = st.number_input("Time Limit (mins)", min_value=1, max_value=240, value=15)
+            with pc4:
                 pass_pct = st.number_input("Passing %", min_value=10.0, max_value=100.0, value=50.0)
 
             paper_desc = st.text_input(
@@ -743,7 +945,7 @@ if st.session_state.user["role"] == "admin":
             )
 
             questions_text = st.text_area(
-                "Questions JSON (Edit or paste your own MCQs)", value=default_json, height=300
+                "Questions JSON (Verify correct_index before publishing)", value=default_json, height=300
             )
 
             if st.button("🚀 Publish Paper to Portal", type="primary"):
@@ -757,13 +959,14 @@ if st.session_state.user["role"] == "admin":
                         conn = get_conn()
                         conn.execute(
                             """
-                            INSERT INTO tests (title, category_id, description, pass_percentage, questions_json)
-                            VALUES (?, ?, ?, ?, ?)
+                            INSERT INTO tests (title, category_id, description, duration_mins, pass_percentage, questions_json)
+                            VALUES (?, ?, ?, ?, ?, ?)
                         """,
                             (
                                 paper_title.strip(),
                                 cat_map[selected_cat_name],
                                 paper_desc.strip(),
+                                int(duration_mins),
                                 pass_pct,
                                 json.dumps(parsed_q),
                             ),
@@ -772,7 +975,7 @@ if st.session_state.user["role"] == "admin":
                         conn.close()
                         st.session_state.generated_mcqs = []
                         st.session_state.draft_title = ""
-                        st.success(f"Paper '{paper_title}' uploaded under '{selected_cat_name}'!")
+                        st.success(f"Paper '{paper_title}' ({duration_mins} min) uploaded under '{selected_cat_name}'!")
                         st.rerun()
                 except Exception as e:
                     st.error(f"Invalid JSON format: {e}")
@@ -783,7 +986,8 @@ if st.session_state.user["role"] == "admin":
         conn = get_conn()
         tests_df = pd.read_sql(
             """
-            SELECT t.id, t.title, COALESCE(c.name, 'Uncategorized') as category, t.pass_percentage, t.description, t.questions_json
+            SELECT t.id, t.title, COALESCE(c.name, 'Uncategorized') as category,
+                   COALESCE(t.duration_mins, 15) as duration_mins, t.pass_percentage, t.description, t.questions_json
             FROM tests t LEFT JOIN categories c ON t.category_id = c.id
             ORDER BY t.id DESC
         """,
@@ -802,7 +1006,11 @@ if st.session_state.user["role"] == "admin":
             row = tests_df[tests_df["id"] == sel_id].iloc[0]
 
             new_title = st.text_input("Edit Title", value=row["title"])
-            new_pass = st.number_input("Edit Passing %", value=float(row["pass_percentage"]))
+            ec_t1, ec_t2 = st.columns(2)
+            with ec_t1:
+                new_duration = st.number_input("Edit Time Limit (mins)", min_value=1, max_value=240, value=int(row["duration_mins"]))
+            with ec_t2:
+                new_pass = st.number_input("Edit Passing %", value=float(row["pass_percentage"]))
             new_desc = st.text_input("Edit Description", value=row["description"])
             new_json = st.text_area(
                 "Edit Questions JSON", value=json.dumps(json.loads(row["questions_json"]), indent=2), height=280
@@ -816,9 +1024,9 @@ if st.session_state.user["role"] == "admin":
                         conn = get_conn()
                         conn.execute(
                             """
-                            UPDATE tests SET title=?, pass_percentage=?, description=?, questions_json=? WHERE id=?
+                            UPDATE tests SET title=?, duration_mins=?, pass_percentage=?, description=?, questions_json=? WHERE id=?
                         """,
-                            (new_title.strip(), new_pass, new_desc.strip(), new_json, sel_id),
+                            (new_title.strip(), int(new_duration), new_pass, new_desc.strip(), new_json, sel_id),
                         )
                         conn.commit()
                         conn.close()
@@ -927,8 +1135,58 @@ if st.session_state.user["role"] == "admin":
                 mime="text/csv",
             )
 
+    # --- TAB 6: ADMIN ACCOUNT SETTINGS ---
+    with tabs[5]:
+        st.subheader("Super Admin Account Settings")
+        admin_user = st.session_state.user
+
+        with st.form("admin_profile_form"):
+            new_full_name = st.text_input("Full Name", value=admin_user["full_name"])
+            new_email = st.text_input("Email Address", value=admin_user["email"])
+            if st.form_submit_button("💾 Update Profile", type="primary"):
+                conn = get_conn()
+                conn.execute(
+                    "UPDATE users SET full_name=?, email=? WHERE id=?",
+                    (new_full_name.strip(), new_email.strip(), admin_user["id"]),
+                )
+                conn.commit()
+                conn.close()
+                st.session_state.user["full_name"] = new_full_name.strip()
+                st.session_state.user["email"] = new_email.strip()
+                st.success("Profile updated.")
+                st.rerun()
+
+        st.divider()
+        with st.form("admin_password_form"):
+            st.markdown("**Change Password**")
+            cur_pass = st.text_input("Current Password", type="password")
+            new_pass = st.text_input("New Password", type="password")
+            confirm_pass = st.text_input("Confirm New Password", type="password")
+            if st.form_submit_button("🔑 Change Password", type="primary"):
+                conn = get_conn()
+                row = conn.execute(
+                    "SELECT password_hash FROM users WHERE id=?", (admin_user["id"],)
+                ).fetchone()
+                if not row or row[0] != hash_password(cur_pass):
+                    conn.close()
+                    st.error("Current password is incorrect.")
+                elif len(new_pass) < 6:
+                    conn.close()
+                    st.warning("New password must be at least 6 characters.")
+                elif new_pass != confirm_pass:
+                    conn.close()
+                    st.error("New passwords do not match.")
+                else:
+                    conn.execute(
+                        "UPDATE users SET password_hash=? WHERE id=?",
+                        (hash_password(new_pass), admin_user["id"]),
+                    )
+                    conn.commit()
+                    conn.close()
+                    st.success("Password changed successfully.")
+
 # ---------------------------------------------------------
-# 9. STUDENT / CLIENT DASHBOARD
+# 9. STUDENT / CLIENT DASHBOARD (ONE-BY-ONE + TIMED EXAM)
 # ---------------------------------------------------------
 else:
     user = st.session_state.user
@@ -945,120 +1203,79 @@ else:
     if st.session_state.active_test:
         test = st.session_state.active_test
         questions = json.loads(test["questions_json"])
+        total_q = len(questions)
+        duration_secs = int(test.get("duration_mins") or 15) * 60
 
-        st.subheader(f"📝 Taking Test: {test['title']}")
-        st.caption(
-            f"Category: {test['category_name']} | Passing Percentage: {test['pass_percentage']}% | Total Questions: {len(questions)}"
+        if st.session_state.exam_start_ts is None:
+            st.session_state.exam_start_ts = time.time()
+
+        elapsed = time.time() - st.session_state.exam_start_ts
+        remaining = max(0, int(duration_secs - elapsed))
+        mins, secs = divmod(remaining, 60)
+        warn_cls = "timer-warn" if remaining <= 60 else ""
+
+        hdr_l, hdr_r = st.columns([3, 1])
+        with hdr_l:
+            st.subheader(f"📝 {test['title']}")
+            st.caption(
+                f"Category: {test['category_name']} | Passing: {test['pass_percentage']}% | Question {st.session_state.exam_q_idx + 1} of {total_q}"
+            )
+        with hdr_r:
+            st.markdown(
+                f'<div class="timer-box {warn_cls}">⏱️ {mins:02d}:{secs:02d}</div>',
+                unsafe_allow_html=True,
+            )
+
+        if remaining <= 0:
+            st.warning("Time is up! Submitting your test automatically...")
+            finalize_student_exam(user, test, questions, st.session_state.exam_answers)
+
+        q_idx = max(0, min(st.session_state.exam_q_idx, total_q - 1))
+        q = questions[q_idx]
+        opts = q.get("options", [])
+
+        st.progress((q_idx + 1) / total_q)
+        st.markdown(
+            f'<div class="question-box"><b>Q{q_idx + 1}. {q["question"]}</b></div>',
+            unsafe_allow_html=True,
         )
-        st.info(test["description"])
 
-        with st.form("exam_form"):
-            user_answers = []
-            for idx, q in enumerate(questions):
-                st.markdown(
-                    f'<div class="question-box"><b>Q{idx+1}. {q["question"]}</b></div>', unsafe_allow_html=True
-                )
-                choice = st.radio(
-                    f"Select answer for Q{idx+1}",
-                    options=q["options"],
-                    index=None,
-                    key=f"q_{idx}",
-                    label_visibility="collapsed",
-                )
-                user_answers.append(choice)
+        saved_choice = st.session_state.exam_answers.get(q_idx)
+        saved_index = opts.index(saved_choice) if saved_choice in opts else None
 
-            submit_exam = st.form_submit_button("✅ Submit Assessment", type="primary", use_container_width=True)
+        choice = st.radio(
+            "Choose an option",
+            options=opts,
+            index=saved_index,
+            key=f"exam_radio_{test['id']}_{q_idx}",
+            label_visibility="collapsed",
+        )
+        if choice is not None:
+            st.session_state.exam_answers[q_idx] = choice
 
-            if submit_exam:
-                score = 0
-                for idx, q in enumerate(questions):
-                    correct_opt = q["options"][q["correct_index"]]
-                    if user_answers[idx] == correct_opt:
-                        score += 1
-                total = len(questions)
-                pct = (score / total) * 100
-                status = "PASS" if pct >= test["pass_percentage"] else "FAIL"
-                now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-                conn = get_conn()
-                conn.execute(
-                    """
-                    INSERT INTO results (student_id, student_no, test_id, test_title, category_name, score, total_questions, percentage, status, answers_json, submitted_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                    (
-                        user["id"],
-                        user["student_no"],
-                        test["id"],
-                        test["title"],
-                        test["category_name"],
-                        score,
-                        total,
-                        pct,
-                        status,
-                        json.dumps(user_answers),
-                        now_str,
-                    ),
-                )
-                conn.commit()
-                conn.close()
-
-                pdf_bytes = generate_result_pdf(
-                    user["full_name"],
-                    user["student_no"],
-                    user["email"],
-                    test["title"],
-                    test["category_name"],
-                    score,
-                    total,
-                    pct,
-                    status,
-                    now_str,
-                )
-
-                smtp_cfg = st.session_state.get(
-                    "smtp_config",
-                    {
-                        "server": "smtp.gmail.com",
-                        "port": 587,
-                        "email": default_smtp_email,
-                        "password": default_smtp_pass,
-                    },
-                )
-                email_sent = False
-                if smtp_cfg.get("email") and smtp_cfg.get("password"):
-                    try:
-                        send_result_email(
-                            smtp_cfg["server"],
-                            smtp_cfg["port"],
-                            smtp_cfg["email"],
-                            smtp_cfg["password"],
-                            user["email"],
-                            user["full_name"],
-                            test["title"],
-                            pct,
-                            status,
-                            pdf_bytes,
-                        )
-                        email_sent = True
-                    except Exception as e:
-                        st.warning(f"Result saved, but email could not be sent: {e}")
-
-                st.session_state.last_result = {
-                    "title": test["title"],
-                    "score": score,
-                    "total": total,
-                    "pct": pct,
-                    "status": status,
-                    "pdf": pdf_bytes,
-                    "email_sent": email_sent,
-                }
-                st.session_state.active_test = None
+        nav1, nav2, nav3, nav4 = st.columns([1, 1, 1, 1.4])
+        with nav1:
+            if st.button("⬅️ Previous", disabled=(q_idx == 0), use_container_width=True):
+                st.session_state.exam_q_idx = q_idx - 1
                 st.rerun()
+        with nav2:
+            if st.button("Next ➡️", disabled=(q_idx >= total_q - 1), use_container_width=True):
+                st.session_state.exam_q_idx = q_idx + 1
+                st.rerun()
+        with nav3:
+            if st.button("Cancel Test", use_container_width=True):
+                st.session_state.active_test = None
+                st.session_state.exam_answers = {}
+                st.session_state.exam_q_idx = 0
+                st.session_state.exam_start_ts = None
+                st.rerun()
+        with nav4:
+            if st.button("✅ Submit Test", type="primary", use_container_width=True):
+                finalize_student_exam(user, test, questions, st.session_state.exam_answers)
 
-        if st.button("← Cancel & Return to Dashboard"):
-            st.session_state.active_test = None
-            st.rerun()
+        # Live 1-second clock tick
+        time.sleep(1)
+        st.rerun()
 
     else:
         if "last_result" in st.session_state:
@@ -1098,7 +1315,9 @@ else:
             conn = get_conn()
             avail_df = pd.read_sql(
                 """
-                SELECT t.id, t.title, COALESCE(c.name, 'General') as category_name, t.description, t.pass_percentage, t.questions_json
+                SELECT t.id, t.title, COALESCE(c.name, 'General') as category_name,
+                       t.description, COALESCE(t.duration_mins, 15) as duration_mins,
+                       t.pass_percentage, t.questions_json
                 FROM tests t LEFT JOIN categories c ON t.category_id = c.id
                 ORDER BY t.id DESC
             """,
@@ -1120,13 +1339,16 @@ else:
                         with c1:
                             st.markdown(f"### {row['title']}")
                             st.caption(
-                                f"Category: **{row['category_name']}** | Passing: **{row['pass_percentage']}%** | Questions: **{len(json.loads(row['questions_json']))}**"
+                                f"Category: **{row['category_name']}** | Time Limit: **{row['duration_mins']} mins** | Passing: **{row['pass_percentage']}%** | Questions: **{len(json.loads(row['questions_json']))}**"
                             )
                             st.write(row["description"])
                         with c2:
                             st.write("")
                             if st.button("Start Test ▶️", key=f"start_{row['id']}", type="primary", use_container_width=True):
                                 st.session_state.active_test = row.to_dict()
+                                st.session_state.exam_answers = {}
+                                st.session_state.exam_q_idx = 0
+                                st.session_state.exam_start_ts = time.time()
                                 st.rerun()
 
         with st_tabs[1]:
