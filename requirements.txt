@@ -1,0 +1,5 @@
+streamlit
+groq
+pandas
+fpdf2
+openpyxl
