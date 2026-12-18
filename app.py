@@ -527,7 +527,7 @@ def generate_result_pdf(
 
 
 # ---------------------------------------------------------
-# 5. EMAIL DISPATCHER (SMTP)
+# 5. EMAIL DISPATCHER & RE-GRADING
 # ---------------------------------------------------------
 def send_result_email(
     smtp_server, smtp_port, sender_email, sender_password, recipient_email, student_name, test_title, percentage, status, pdf_bytes
@@ -652,6 +652,51 @@ def finalize_student_exam(user, test, questions, answers_dict):
     st.session_state.exam_q_idx = 0
     st.session_state.exam_start_ts = None
     st.rerun()
+
+
+def regrade_test_results(test_id: int) -> int:
+    conn = get_conn()
+    test_row = conn.execute(
+        "SELECT questions_json, pass_percentage FROM tests WHERE id = ?",
+        (int(test_id),),
+    ).fetchone()
+    if not test_row:
+        conn.close()
+        return 0
+
+    questions = json.loads(test_row[0])
+    pass_pct = float(test_row[1] if test_row[1] is not None else 50.0)
+    total = len(questions)
+
+    attempts = conn.execute(
+        "SELECT id, answers_json FROM results WHERE test_id = ?",
+        (int(test_id),),
+    ).fetchall()
+
+    updated = 0
+    for res_id, answers_json in attempts:
+        try:
+            user_answers = json.loads(answers_json) if answers_json else []
+        except Exception:
+            user_answers = []
+
+        score = grade_attempt(questions, user_answers)
+        pct = (score / total * 100) if total > 0 else 0.0
+        status = "PASS" if pct >= pass_pct else "FAIL"
+
+        conn.execute(
+            """
+            UPDATE results
+            SET score = ?, total_questions = ?, percentage = ?, status = ?
+            WHERE id = ?
+        """,
+            (score, total, pct, status, res_id),
+        )
+        updated += 1
+
+    conn.commit()
+    conn.close()
+    return updated
 
 
 # ---------------------------------------------------------
@@ -1106,7 +1151,7 @@ if st.session_state.user["role"] == "admin":
                     conn.close()
                     st.rerun()
 
-    # --- TAB 5: RESULTS & STUDENT NO LOOKUP ---
+    # --- TAB 5: RESULTS, STUDENT NO LOOKUP & RE-GRADE ---
     with tabs[4]:
         st.subheader("All Results & Student Record Lookup")
         lookup_no = st.text_input(
@@ -1136,6 +1181,33 @@ if st.session_state.user["role"] == "admin":
             if lookup_no.strip():
                 avg_pct = results_df["percentage"].mean()
                 st.success(f"Found **{len(results_df)}** record(s) for `{lookup_no}` | Average Score: **{avg_pct:.1f}%**")
+
+            with st.expander("🔁 Re-grade Existing Attempts After Answer-Key Edit"):
+                conn = get_conn()
+                regrade_tests = pd.read_sql(
+                    """
+                    SELECT DISTINCT r.test_id, r.test_title
+                    FROM results r
+                    JOIN tests t ON r.test_id = t.id
+                    ORDER BY r.test_title
+                """,
+                    conn,
+                )
+                conn.close()
+
+                if regrade_tests.empty:
+                    st.caption("No re-gradable tests found.")
+                else:
+                    rg_choice = st.selectbox(
+                        "Select Test to Recalculate",
+                        [f"#{int(r['test_id'])} - {r['test_title']}" for _, r in regrade_tests.iterrows()],
+                        key="regrade_test_select",
+                    )
+                    rg_test_id = int(rg_choice.split(" - ")[0].replace("#", ""))
+                    if st.button("🔁 Re-grade All Attempts for Selected Test", type="primary"):
+                        count = regrade_test_results(rg_test_id)
+                        st.success(f"Recalculated {count} attempt(s) using the latest answer key.")
+                        st.rerun()
 
             st.dataframe(results_df, use_container_width=True, hide_index=True)
 
