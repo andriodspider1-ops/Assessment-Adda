@@ -1,17 +1,19 @@
-import streamlit as st
-import sqlite3
-import pandas as pd
 import hashlib
 import json
 import re
 import smtplib
+import sqlite3
 from datetime import datetime
+from email import encoders
+from email.mime.base import MIMEBase
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.mime.base import MIMEBase
-from email import encoders
-from groq import Groq
+
+import pandas as pd
+import streamlit as st
+from docx import Document
 from fpdf import FPDF
+from groq import Groq
 
 # ---------------------------------------------------------
 # 1. PAGE CONFIG & MODERN CUSTOM CSS
@@ -20,10 +22,11 @@ st.set_page_config(
     page_title="AssessPro AI | Smart Exam Portal",
     page_icon="🎓",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-st.markdown("""
+st.markdown(
+    """
 <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
     html, body, [class*="css"] {
@@ -83,25 +86,30 @@ st.markdown("""
         font-weight: 600;
     }
 </style>
-""", unsafe_allow_html=True)
+""",
+    unsafe_allow_html=True,
+)
 
 # ---------------------------------------------------------
 # 2. DATABASE SETUP & HELPERS
 # ---------------------------------------------------------
 DB_FILE = "assessment_portal.db"
 
+
 def hash_password(password: str) -> str:
     return hashlib.sha256(password.encode()).hexdigest()
+
 
 def get_conn():
     return sqlite3.connect(DB_FILE, check_same_thread=False)
 
+
 def init_db():
     conn = get_conn()
     c = conn.cursor()
-    
-    # Users (Super Admin & Students/Clients)
-    c.execute("""
+
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             student_no TEXT UNIQUE,
@@ -112,19 +120,21 @@ def init_db():
             role TEXT NOT NULL CHECK(role IN ('admin', 'student')),
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
-    """)
-    
-    # Categories
-    c.execute("""
+    """
+    )
+
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT UNIQUE NOT NULL,
             description TEXT
         )
-    """)
-    
-    # Tests / Papers
-    c.execute("""
+    """
+    )
+
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS tests (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
@@ -136,10 +146,11 @@ def init_db():
             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL
         )
-    """)
-    
-    # Results
-    c.execute("""
+    """
+    )
+
+    c.execute(
+        """
         CREATE TABLE IF NOT EXISTS results (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             student_id INTEGER NOT NULL,
@@ -156,36 +167,48 @@ def init_db():
             FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE,
             FOREIGN KEY (test_id) REFERENCES tests(id) ON DELETE CASCADE
         )
-    """)
-    
-    # Default Super Admin
+    """
+    )
+
     c.execute("SELECT * FROM users WHERE username = 'admin'")
     if not c.fetchone():
-        c.execute("""
+        c.execute(
+            """
             INSERT INTO users (student_no, username, full_name, email, password_hash, role)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, ("ADM-001", "admin", "Super Admin", "admin@assesspro.local", hash_password("admin123"), "admin"))
-    
-    # Default Category
+        """,
+            ("ADM-001", "admin", "Super Admin", "admin@assesspro.local", hash_password("admin123"), "admin"),
+        )
+
     c.execute("SELECT COUNT(*) FROM categories")
     if c.fetchone()[0] == 0:
-        c.execute("INSERT INTO categories (name, description) VALUES (?, ?)", 
-                  ("General Knowledge", "General aptitude and IT assessment tests"))
-    
+        c.execute(
+            "INSERT INTO categories (name, description) VALUES (?, ?)",
+            ("General Knowledge", "General aptitude and IT assessment tests"),
+        )
+
     conn.commit()
     conn.close()
+
 
 init_db()
 
 # ---------------------------------------------------------
-# 3. GROQ AI MCQ GENERATOR
+# 3. GROQ AI MCQ GENERATOR & .DOCX PARSERS
 # ---------------------------------------------------------
+def _clean_json_array(raw: str):
+    cleaned = raw.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    return json.loads(cleaned)
+
+
 def generate_mcqs_with_groq(api_key: str, topic: str, num_questions: int, difficulty: str):
     client = Groq(api_key=api_key)
     prompt = f"""
     Generate exactly {num_questions} multiple-choice questions (MCQs) on the topic: "{topic}".
     Difficulty level: {difficulty}.
-    
+
     Return ONLY a valid JSON array of objects, with no extra markdown, explanation, or text outside the JSON.
     Each object must follow this exact structure:
     {{
@@ -199,35 +222,132 @@ def generate_mcqs_with_groq(api_key: str, topic: str, num_questions: int, diffic
         model="llama-3.3-70b-versatile",
         messages=[
             {"role": "system", "content": "You are an expert exam creator. Output strictly valid JSON array only."},
-            {"role": "user", "content": prompt}
+            {"role": "user", "content": prompt},
         ],
         temperature=0.5,
-        max_tokens=3000
+        max_tokens=3000,
     )
-    raw = completion.choices[0].message.content.strip()
-    # Clean markdown code fences if present
-    raw = re.sub(r"^```(?:json)?\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
-    return json.loads(raw)
+    return _clean_json_array(completion.choices[0].message.content)
+
+
+def extract_text_from_docx(uploaded_file) -> str:
+    doc = Document(uploaded_file)
+    chunks = []
+
+    for p in doc.paragraphs:
+        text = p.text.strip()
+        if text:
+            chunks.append(text)
+
+    for table in doc.tables:
+        for row in table.rows:
+            cells = [c.text.strip() for c in row.cells if c.text.strip()]
+            if cells:
+                chunks.append(" | ".join(cells))
+
+    return "\n".join(chunks)
+
+
+def parse_mcqs_from_docx_text(raw_text: str):
+    """Best-effort deterministic parser for standard MCQ Word docs."""
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in raw_text.splitlines() if ln.strip()]
+    questions = []
+    current = None
+
+    q_pattern = re.compile(r"^(?:Q(?:uestion)?\s*\d+[\).\:\-]?|\d+[\).\:])\s*(.+)$", re.IGNORECASE)
+    opt_pattern = re.compile(r"^(?:Option\s*)?([A-D])[\).\:\-]\s*(.+)$", re.IGNORECASE)
+    ans_pattern = re.compile(
+        r"^(?:Ans(?:wer)?|Correct(?:\s*Answer)?|Key)\s*[:\-]\s*(?:Option\s*)?([A-D1-4])",
+        re.IGNORECASE,
+    )
+
+    def finalize_current():
+        if not current:
+            return
+        if current.get("question") and len(current["options"]) >= 2:
+            opts = current["options"][:4]
+            while len(opts) < 4:
+                opts.append(f"Option {len(opts) + 1}")
+            idx = current.get("correct_index", 0)
+            if not isinstance(idx, int) or not (0 <= idx < len(opts)):
+                idx = 0
+            questions.append(
+                {
+                    "question": current["question"],
+                    "options": opts,
+                    "correct_index": idx,
+                }
+            )
+
+    for line in lines:
+        ans_match = ans_pattern.match(line)
+        if ans_match and current:
+            token = ans_match.group(1).upper()
+            if token in {"A", "B", "C", "D"}:
+                current["correct_index"] = "ABCD".index(token)
+            elif token in {"1", "2", "3", "4"}:
+                current["correct_index"] = int(token) - 1
+            continue
+
+        opt_match = opt_pattern.match(line)
+        if opt_match and current:
+            current["options"].append(opt_match.group(2).strip())
+            continue
+
+        q_match = q_pattern.match(line)
+        if q_match:
+            finalize_current()
+            current = {"question": q_match.group(1).strip(), "options": [], "correct_index": 0}
+        elif current and not current["options"]:
+            current["question"] = f"{current['question']} {line}".strip()
+
+    finalize_current()
+    return questions
+
+
+def parse_mcqs_with_groq_from_text(api_key: str, raw_text: str):
+    client = Groq(api_key=api_key)
+    prompt = f"""
+    Extract all multiple-choice questions (MCQs) from the exam paper text below.
+    Return ONLY a valid JSON array with no markdown fences or extra text.
+    Each item must have:
+    - "question": string
+    - "options": array of 4 strings
+    - "correct_index": integer from 0 to 3 (infer best answer if answer key is missing)
+
+    Exam text:
+    {raw_text[:12000]}
+    """
+    completion = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {"role": "system", "content": "You convert exam documents into strictly valid JSON arrays."},
+            {"role": "user", "content": prompt},
+        ],
+        temperature=0.2,
+        max_tokens=4000,
+    )
+    return _clean_json_array(completion.choices[0].message.content)
+
 
 # ---------------------------------------------------------
 # 4. PDF RESULT CARD GENERATOR
 # ---------------------------------------------------------
-def generate_result_pdf(student_name, student_no, student_email, test_title, category_name, score, total, percentage, status, date_str):
+def generate_result_pdf(
+    student_name, student_no, student_email, test_title, category_name, score, total, percentage, status, date_str
+):
     pdf = FPDF()
     pdf.add_page()
-    
-    # Header Banner
+
     pdf.set_fill_color(30, 60, 114)
-    pdf.rect(0, 0, 210, 40, 'F')
+    pdf.rect(0, 0, 210, 40, "F")
     pdf.set_text_color(255, 255, 255)
     pdf.set_font("Helvetica", "B", 22)
     pdf.set_y(12)
     pdf.cell(0, 10, "ASSESSPRO AI - OFFICIAL RESULT CARD", align="C", new_x="LMARGIN", new_y="NEXT")
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(0, 8, "Automated Examination & Assessment Portal", align="C", new_x="LMARGIN", new_y="NEXT")
-    
-    # Student Details
+
     pdf.set_text_color(30, 41, 59)
     pdf.set_y(52)
     pdf.set_font("Helvetica", "B", 13)
@@ -235,30 +355,29 @@ def generate_result_pdf(student_name, student_no, student_email, test_title, cat
     pdf.set_draw_color(203, 213, 225)
     pdf.line(10, pdf.get_y(), 200, pdf.get_y())
     pdf.ln(4)
-    
+
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(50, 8, "Student ID / Roll No:", border=0)
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 8, f"{student_no}", new_x="LMARGIN", new_y="NEXT")
-    
+
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(50, 8, "Full Name:", border=0)
     pdf.set_font("Helvetica", "B", 11)
     pdf.cell(0, 8, f"{student_name}", new_x="LMARGIN", new_y="NEXT")
-    
+
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(50, 8, "Email Address:", border=0)
     pdf.set_font("Helvetica", "", 11)
     pdf.cell(0, 8, f"{student_email}", new_x="LMARGIN", new_y="NEXT")
-    
+
     pdf.ln(8)
-    
-    # Test Performance Table
+
     pdf.set_font("Helvetica", "B", 13)
     pdf.cell(0, 10, "Assessment Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.line(10, pdf.get_y(), 200, pdf.get_y())
     pdf.ln(5)
-    
+
     rows = [
         ("Test / Paper Title", str(test_title)),
         ("Category", str(category_name)),
@@ -267,7 +386,7 @@ def generate_result_pdf(student_name, student_no, student_email, test_title, cat
         ("Percentage", f"{percentage:.2f}%"),
         ("Final Status", str(status).upper()),
     ]
-    
+
     for label, value in rows:
         pdf.set_font("Helvetica", "B", 11)
         pdf.set_fill_color(241, 245, 249)
@@ -280,23 +399,26 @@ def generate_result_pdf(student_name, student_no, student_email, test_title, cat
         pdf.set_font("Helvetica", "B" if label == "Final Status" else "", 11)
         pdf.cell(115, 10, f"  {value}", border=1, new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(30, 41, 59)
-    
+
     pdf.ln(15)
     pdf.set_font("Helvetica", "I", 9)
     pdf.set_text_color(100, 116, 139)
     pdf.cell(0, 8, "This is a system-generated result card issued by AssessPro AI.", align="C", new_x="LMARGIN", new_y="NEXT")
-    
+
     return bytes(pdf.output())
+
 
 # ---------------------------------------------------------
 # 5. EMAIL DISPATCHER (SMTP)
 # ---------------------------------------------------------
-def send_result_email(smtp_server, smtp_port, sender_email, sender_password, recipient_email, student_name, test_title, percentage, status, pdf_bytes):
+def send_result_email(
+    smtp_server, smtp_port, sender_email, sender_password, recipient_email, student_name, test_title, percentage, status, pdf_bytes
+):
     msg = MIMEMultipart()
     msg["From"] = sender_email
     msg["To"] = recipient_email
     msg["Subject"] = f"Result Card: {test_title} | Status: {status}"
-    
+
     body = f"""
     Hello {student_name},
 
@@ -311,19 +433,20 @@ def send_result_email(smtp_server, smtp_port, sender_email, sender_password, rec
     AssessPro AI Examination Portal
     """
     msg.attach(MIMEText(body, "plain"))
-    
+
     part = MIMEBase("application", "octet-stream")
     part.set_payload(pdf_bytes)
     encoders.encode_base64(part)
-    safe_title = re.sub(r'[^a-zA-Z0-9_-]', '_', test_title)
+    safe_title = re.sub(r"[^a-zA-Z0-9_-]", "_", test_title)
     part.add_header("Content-Disposition", f"attachment; filename=Result_Card_{safe_title}.pdf")
     msg.attach(part)
-    
+
     server = smtplib.SMTP(smtp_server, int(smtp_port))
     server.starttls()
     server.login(sender_email, sender_password)
     server.sendmail(sender_email, recipient_email, msg.as_string())
     server.quit()
+
 
 # ---------------------------------------------------------
 # 6. SESSION STATE & SIDEBAR CONFIGURATION
@@ -334,8 +457,9 @@ if "generated_mcqs" not in st.session_state:
     st.session_state.generated_mcqs = []
 if "active_test" not in st.session_state:
     st.session_state.active_test = None
+if "draft_title" not in st.session_state:
+    st.session_state.draft_title = ""
 
-# Read secrets if deployed on Streamlit Cloud
 default_groq = st.secrets.get("GROQ_API_KEY", "") if hasattr(st, "secrets") else ""
 default_smtp_email = st.secrets.get("SMTP_EMAIL", "") if hasattr(st, "secrets") else ""
 default_smtp_pass = st.secrets.get("SMTP_PASSWORD", "") if hasattr(st, "secrets") else ""
@@ -344,7 +468,7 @@ with st.sidebar:
     st.markdown("## 🎓 **AssessPro AI**")
     st.caption("Smart Assessment & Exam Portal")
     st.divider()
-    
+
     if st.session_state.user:
         u = st.session_state.user
         st.success(f"Logged in as **{u['full_name']}**")
@@ -354,35 +478,42 @@ with st.sidebar:
             st.session_state.active_test = None
             st.rerun()
         st.divider()
-        
+
         if u["role"] == "admin":
             with st.expander("⚙️ Groq API & Email Settings"):
-                groq_key = st.text_input("Groq API Key", value=default_groq, type="password", help="Get free key at console.groq.com")
+                groq_key = st.text_input(
+                    "Groq API Key", value=default_groq, type="password", help="Get free key at console.groq.com"
+                )
                 st.session_state["groq_api_key"] = groq_key
-                
+
                 st.markdown("**SMTP Email (for Result Cards)**")
                 smtp_server = st.text_input("SMTP Server", value="smtp.gmail.com")
                 smtp_port = st.number_input("SMTP Port", value=587)
                 smtp_email = st.text_input("Sender Email", value=default_smtp_email)
-                smtp_pass = st.text_input("App Password", value=default_smtp_pass, type="password", help="Use Gmail 16-char App Password")
+                smtp_pass = st.text_input(
+                    "App Password", value=default_smtp_pass, type="password", help="Use Gmail 16-char App Password"
+                )
                 st.session_state["smtp_config"] = {
                     "server": smtp_server,
                     "port": smtp_port,
                     "email": smtp_email,
-                    "password": smtp_pass
+                    "password": smtp_pass,
                 }
 
 # ---------------------------------------------------------
 # 7. LOGIN SCREEN
 # ---------------------------------------------------------
 if not st.session_state.user:
-    st.markdown("""
+    st.markdown(
+        """
     <div class="hero-card">
         <h1>🎓 AssessPro AI — Assessment Portal</h1>
         <p style="font-size:1.1rem; opacity:0.9;">AI-Powered MCQ Paper Creation, Online Testing, Automated Result Cards & Analytics</p>
     </div>
-    """, unsafe_allow_html=True)
-    
+    """,
+        unsafe_allow_html=True,
+    )
+
     col1, col2, col3 = st.columns([1, 1.5, 1])
     with col2:
         st.subheader("🔐 Sign In to Your Account")
@@ -390,22 +521,29 @@ if not st.session_state.user:
             login_id = st.text_input("Username or Student Roll No (e.g., STU-101)")
             password = st.text_input("Password", type="password")
             submitted = st.form_submit_button("Login", type="primary", use_container_width=True)
-            
+
             if submitted:
                 conn = get_conn()
                 c = conn.cursor()
-                c.execute("""
-                    SELECT id, student_no, username, full_name, email, role 
-                    FROM users 
+                c.execute(
+                    """
+                    SELECT id, student_no, username, full_name, email, role
+                    FROM users
                     WHERE (username = ? OR student_no = ?) AND password_hash = ?
-                """, (login_id.strip(), login_id.strip(), hash_password(password)))
+                """,
+                    (login_id.strip(), login_id.strip(), hash_password(password)),
+                )
                 row = c.fetchone()
                 conn.close()
-                
+
                 if row:
                     st.session_state.user = {
-                        "id": row[0], "student_no": row[1], "username": row[2],
-                        "full_name": row[3], "email": row[4], "role": row[5]
+                        "id": row[0],
+                        "student_no": row[1],
+                        "username": row[2],
+                        "full_name": row[3],
+                        "email": row[4],
+                        "role": row[5],
                     }
                     st.rerun()
                 else:
@@ -417,39 +555,56 @@ if not st.session_state.user:
 # 8. SUPER ADMIN DASHBOARD
 # ---------------------------------------------------------
 if st.session_state.user["role"] == "admin":
-    st.markdown("""
+    st.markdown(
+        """
     <div class="hero-card">
         <h2>🛡️ Super Admin Control Center</h2>
-        <p>Manage Categories, AI MCQ Papers, Students, and Automated Result Cards</p>
+        <p>Manage Categories, AI MCQ Papers, .docx Imports, Students, and Automated Result Cards</p>
     </div>
-    """, unsafe_allow_html=True)
-    
+    """,
+        unsafe_allow_html=True,
+    )
+
     conn = get_conn()
     total_students = pd.read_sql("SELECT COUNT(*) as c FROM users WHERE role='student'", conn)["c"][0]
     total_cats = pd.read_sql("SELECT COUNT(*) as c FROM categories", conn)["c"][0]
     total_tests = pd.read_sql("SELECT COUNT(*) as c FROM tests", conn)["c"][0]
     total_attempts = pd.read_sql("SELECT COUNT(*) as c FROM results", conn)["c"][0]
     conn.close()
-    
+
     m1, m2, m3, m4 = st.columns(4)
     with m1:
-        st.markdown(f'<div class="metric-card"><div class="metric-val">{total_students}</div><div class="metric-label">Registered Students</div></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-val">{total_students}</div><div class="metric-label">Registered Students</div></div>',
+            unsafe_allow_html=True,
+        )
     with m2:
-        st.markdown(f'<div class="metric-card"><div class="metric-val">{total_cats}</div><div class="metric-label">Test Categories</div></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-val">{total_cats}</div><div class="metric-label">Test Categories</div></div>',
+            unsafe_allow_html=True,
+        )
     with m3:
-        st.markdown(f'<div class="metric-card"><div class="metric-val">{total_tests}</div><div class="metric-label">Uploaded Papers</div></div>', unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-val">{total_tests}</div><div class="metric-label">Uploaded Papers</div></div>',
+            unsafe_allow_html=True,
+        )
     with m4:
-        st.markdown(f'<div class="metric-card"><div class="metric-val">{total_attempts}</div><div class="metric-label">Total Test Attempts</div></div>', unsafe_allow_html=True)
-    
+        st.markdown(
+            f'<div class="metric-card"><div class="metric-val">{total_attempts}</div><div class="metric-label">Total Test Attempts</div></div>',
+            unsafe_allow_html=True,
+        )
+
     st.write("")
-    tabs = st.tabs([
-        "📁 Categories",
-        "✨ Create & Upload Paper (Groq AI)",
-        "📝 Edit / Delete Papers",
-        "👥 Manage Students",
-        "📊 Results & Student Lookup"
-    ])
-    
+    tabs = st.tabs(
+        [
+            "📁 Categories",
+            "✨ Create & Upload Paper (Groq AI / .docx)",
+            "📝 Edit / Delete Papers",
+            "👥 Manage Students",
+            "📊 Results & Student Lookup",
+        ]
+    )
+
     # --- TAB 1: CATEGORIES ---
     with tabs[0]:
         st.subheader("Manage Test Categories")
@@ -462,7 +617,10 @@ if st.session_state.user["role"] == "admin":
                     if cat_name.strip():
                         try:
                             conn = get_conn()
-                            conn.execute("INSERT INTO categories (name, description) VALUES (?, ?)", (cat_name.strip(), cat_desc.strip()))
+                            conn.execute(
+                                "INSERT INTO categories (name, description) VALUES (?, ?)",
+                                (cat_name.strip(), cat_desc.strip()),
+                            )
                             conn.commit()
                             conn.close()
                             st.success(f"Category '{cat_name}' added!")
@@ -483,20 +641,49 @@ if st.session_state.user["role"] == "admin":
                     conn.close()
                     st.rerun()
 
-    # --- TAB 2: CREATE & UPLOAD PAPER (GROQ AI + MANUAL) ---
+    # --- TAB 2: CREATE & UPLOAD PAPER (GROQ AI + .DOCX + MANUAL) ---
     with tabs[1]:
         st.subheader("Design & Upload MCQ Paper")
         conn = get_conn()
         cats_df = pd.read_sql("SELECT id, name FROM categories", conn)
         conn.close()
-        
+
         if cats_df.empty:
             st.warning("Please create at least one category first.")
         else:
             cat_map = dict(zip(cats_df["name"], cats_df["id"]))
-            
-            # AI Generation Box
-            with st.expander("🤖 Generate MCQs Automatically with Groq AI", expanded=True):
+
+            with st.expander("📄 Import MCQ Paper from .docx File", expanded=True):
+                docx_file = st.file_uploader("Upload Word Document (.docx)", type=["docx"])
+                use_ai_fallback = st.checkbox("Use Groq AI fallback if formatting is irregular", value=True)
+
+                if docx_file is not None and st.button("📥 Parse .docx Questions"):
+                    try:
+                        doc_text = extract_text_from_docx(docx_file)
+                        parsed = parse_mcqs_from_docx_text(doc_text)
+
+                        if not parsed and use_ai_fallback:
+                            api_key = st.session_state.get("groq_api_key", "") or default_groq
+                            if not api_key:
+                                st.error("Add a Groq API Key in the sidebar to parse non-standard .docx layouts.")
+                            else:
+                                with st.spinner("Parsing .docx with Groq AI..."):
+                                    parsed = parse_mcqs_with_groq_from_text(api_key, doc_text)
+
+                        if parsed:
+                            st.session_state.generated_mcqs = parsed
+                            if not st.session_state.draft_title:
+                                st.session_state.draft_title = docx_file.name.rsplit(".", 1)[0]
+                            st.success(f"Loaded {len(parsed)} MCQs from {docx_file.name}. Review below and publish.")
+                            st.rerun()
+                        else:
+                            st.warning(
+                                "Could not detect MCQs automatically. Check formatting or enable Groq AI fallback."
+                            )
+                    except Exception as e:
+                        st.error(f"Failed to read .docx file: {e}")
+
+            with st.expander("🤖 Generate MCQs Automatically with Groq AI"):
                 gc1, gc2, gc3 = st.columns([2, 1, 1])
                 with gc1:
                     ai_topic = st.text_input("Topic / Subject", placeholder="e.g., Python Loops & Functions")
@@ -504,7 +691,7 @@ if st.session_state.user["role"] == "admin":
                     ai_count = st.number_input("No. of MCQs", min_value=1, max_value=20, value=5)
                 with gc3:
                     ai_diff = st.selectbox("Difficulty", ["Easy", "Medium", "Hard"])
-                
+
                 if st.button("✨ Generate MCQs with Groq"):
                     api_key = st.session_state.get("groq_api_key", "") or default_groq
                     if not api_key:
@@ -516,33 +703,49 @@ if st.session_state.user["role"] == "admin":
                             try:
                                 mcqs = generate_mcqs_with_groq(api_key, ai_topic, ai_count, ai_diff)
                                 st.session_state.generated_mcqs = mcqs
-                                st.success(f"Generated {len(mcqs)} MCQs successfully! Review or edit below before saving.")
+                                st.session_state.draft_title = ai_topic.strip()
+                                st.success(f"Generated {len(mcqs)} MCQs successfully! Review or edit below.")
+                                st.rerun()
                             except Exception as e:
                                 st.error(f"Groq AI Error: {e}")
 
-            # Paper Metadata & Questions Form
             st.divider()
             pc1, pc2, pc3 = st.columns([2, 1, 1])
             with pc1:
-                paper_title = st.text_input("Paper Title", value=ai_topic if 'ai_topic' in locals() else "")
+                paper_title = st.text_input("Paper Title", value=st.session_state.draft_title)
             with pc2:
                 selected_cat_name = st.selectbox("Category", list(cat_map.keys()))
             with pc3:
                 pass_pct = st.number_input("Passing %", min_value=10.0, max_value=100.0, value=50.0)
-            
-            paper_desc = st.text_input("Instructions / Description", value="Read each question carefully and select the best option.")
-            
-            # Preview / Edit JSON or add manually
-            default_json = json.dumps(st.session_state.generated_mcqs, indent=2) if st.session_state.generated_mcqs else json.dumps([
-                {
-                    "question": "What does CPU stand for?",
-                    "options": ["Central Processing Unit", "Computer Personal Unit", "Central Program Utility", "Control Processing Unit"],
-                    "correct_index": 0
-                }
-            ], indent=2)
-            
-            questions_text = st.text_area("Questions JSON (Edit or paste your own MCQs)", value=default_json, height=300)
-            
+
+            paper_desc = st.text_input(
+                "Instructions / Description", value="Read each question carefully and select the best option."
+            )
+
+            default_json = (
+                json.dumps(st.session_state.generated_mcqs, indent=2)
+                if st.session_state.generated_mcqs
+                else json.dumps(
+                    [
+                        {
+                            "question": "What does CPU stand for?",
+                            "options": [
+                                "Central Processing Unit",
+                                "Computer Personal Unit",
+                                "Central Program Utility",
+                                "Control Processing Unit",
+                            ],
+                            "correct_index": 0,
+                        }
+                    ],
+                    indent=2,
+                )
+            )
+
+            questions_text = st.text_area(
+                "Questions JSON (Edit or paste your own MCQs)", value=default_json, height=300
+            )
+
             if st.button("🚀 Publish Paper to Portal", type="primary"):
                 try:
                     parsed_q = json.loads(questions_text)
@@ -552,13 +755,23 @@ if st.session_state.user["role"] == "admin":
                         st.error("Please enter a Paper Title.")
                     else:
                         conn = get_conn()
-                        conn.execute("""
+                        conn.execute(
+                            """
                             INSERT INTO tests (title, category_id, description, pass_percentage, questions_json)
                             VALUES (?, ?, ?, ?, ?)
-                        """, (paper_title.strip(), cat_map[selected_cat_name], paper_desc.strip(), pass_pct, json.dumps(parsed_q)))
+                        """,
+                            (
+                                paper_title.strip(),
+                                cat_map[selected_cat_name],
+                                paper_desc.strip(),
+                                pass_pct,
+                                json.dumps(parsed_q),
+                            ),
+                        )
                         conn.commit()
                         conn.close()
                         st.session_state.generated_mcqs = []
+                        st.session_state.draft_title = ""
                         st.success(f"Paper '{paper_title}' uploaded under '{selected_cat_name}'!")
                         st.rerun()
                 except Exception as e:
@@ -568,34 +781,45 @@ if st.session_state.user["role"] == "admin":
     with tabs[2]:
         st.subheader("Edit or Delete Uploaded Papers")
         conn = get_conn()
-        tests_df = pd.read_sql("""
+        tests_df = pd.read_sql(
+            """
             SELECT t.id, t.title, COALESCE(c.name, 'Uncategorized') as category, t.pass_percentage, t.description, t.questions_json
             FROM tests t LEFT JOIN categories c ON t.category_id = c.id
             ORDER BY t.id DESC
-        """, conn)
+        """,
+            conn,
+        )
         conn.close()
-        
+
         if tests_df.empty:
             st.info("No papers uploaded yet.")
         else:
-            sel_test_title = st.selectbox("Select Paper to Manage", [f"#{r['id']} - {r['title']} ({r['category']})" for _, r in tests_df.iterrows()])
+            sel_test_title = st.selectbox(
+                "Select Paper to Manage",
+                [f"#{r['id']} - {r['title']} ({r['category']})" for _, r in tests_df.iterrows()],
+            )
             sel_id = int(sel_test_title.split(" - ")[0].replace("#", ""))
             row = tests_df[tests_df["id"] == sel_id].iloc[0]
-            
+
             new_title = st.text_input("Edit Title", value=row["title"])
             new_pass = st.number_input("Edit Passing %", value=float(row["pass_percentage"]))
             new_desc = st.text_input("Edit Description", value=row["description"])
-            new_json = st.text_area("Edit Questions JSON", value=json.dumps(json.loads(row["questions_json"]), indent=2), height=280)
-            
+            new_json = st.text_area(
+                "Edit Questions JSON", value=json.dumps(json.loads(row["questions_json"]), indent=2), height=280
+            )
+
             ec1, ec2 = st.columns(2)
             with ec1:
                 if st.button("💾 Save Changes", type="primary", use_container_width=True):
                     try:
                         json.loads(new_json)
                         conn = get_conn()
-                        conn.execute("""
+                        conn.execute(
+                            """
                             UPDATE tests SET title=?, pass_percentage=?, description=?, questions_json=? WHERE id=?
-                        """, (new_title.strip(), new_pass, new_desc.strip(), new_json, sel_id))
+                        """,
+                            (new_title.strip(), new_pass, new_desc.strip(), new_json, sel_id),
+                        )
                         conn.commit()
                         conn.close()
                         st.success("Paper updated successfully!")
@@ -627,10 +851,13 @@ if st.session_state.user["role"] == "admin":
                     if all([s_no, s_name, s_email, s_user, s_pass]):
                         try:
                             conn = get_conn()
-                            conn.execute("""
+                            conn.execute(
+                                """
                                 INSERT INTO users (student_no, username, full_name, email, password_hash, role)
                                 VALUES (?, ?, ?, ?, ?, 'student')
-                            """, (s_no.strip(), s_user.strip(), s_name.strip(), s_email.strip(), hash_password(s_pass)))
+                            """,
+                                (s_no.strip(), s_user.strip(), s_name.strip(), s_email.strip(), hash_password(s_pass)),
+                            )
                             conn.commit()
                             conn.close()
                             st.success(f"Student {s_name} ({s_no}) added!")
@@ -641,11 +868,16 @@ if st.session_state.user["role"] == "admin":
                         st.warning("Please fill in all fields.")
         with sc2:
             conn = get_conn()
-            stu_df = pd.read_sql("SELECT id, student_no, full_name, username, email, created_at FROM users WHERE role='student' ORDER BY id DESC", conn)
+            stu_df = pd.read_sql(
+                "SELECT id, student_no, full_name, username, email, created_at FROM users WHERE role='student' ORDER BY id DESC",
+                conn,
+            )
             conn.close()
             st.dataframe(stu_df, use_container_width=True, hide_index=True)
             if not stu_df.empty:
-                rem_stu = st.selectbox("Select Student to Remove", [f"{r['student_no']} - {r['full_name']}" for _, r in stu_df.iterrows()])
+                rem_stu = st.selectbox(
+                    "Select Student to Remove", [f"{r['student_no']} - {r['full_name']}" for _, r in stu_df.iterrows()]
+                )
                 rem_no = rem_stu.split(" - ")[0]
                 if st.button("🗑️ Remove Student"):
                     conn = get_conn()
@@ -657,36 +889,42 @@ if st.session_state.user["role"] == "admin":
     # --- TAB 5: RESULTS & STUDENT NO LOOKUP ---
     with tabs[4]:
         st.subheader("All Results & Student Record Lookup")
-        lookup_no = st.text_input("🔍 Search by Student No / Roll No (Leave blank to view all)", placeholder="e.g., STU-101")
-        
+        lookup_no = st.text_input(
+            "🔍 Search by Student No / Roll No (Leave blank to view all)", placeholder="e.g., STU-101"
+        )
+
         conn = get_conn()
         query = """
-            SELECT r.id, r.student_no, u.full_name, u.email, r.test_title, r.category_name, 
+            SELECT r.id, r.student_no, u.full_name, u.email, r.test_title, r.category_name,
                    r.score, r.total_questions, r.percentage, r.status, r.submitted_at
             FROM results r
             JOIN users u ON r.student_id = u.id
         """
         if lookup_no.strip():
-            results_df = pd.read_sql(query + " WHERE r.student_no LIKE ? ORDER BY r.submitted_at DESC", conn, params=(f"%{lookup_no.strip()}%",))
+            results_df = pd.read_sql(
+                query + " WHERE r.student_no LIKE ? ORDER BY r.submitted_at DESC",
+                conn,
+                params=(f"%{lookup_no.strip()}%",),
+            )
         else:
             results_df = pd.read_sql(query + " ORDER BY r.submitted_at DESC", conn)
         conn.close()
-        
+
         if results_df.empty:
             st.info("No test results found.")
         else:
             if lookup_no.strip():
                 avg_pct = results_df["percentage"].mean()
                 st.success(f"Found **{len(results_df)}** record(s) for `{lookup_no}` | Average Score: **{avg_pct:.1f}%**")
-            
+
             st.dataframe(results_df, use_container_width=True, hide_index=True)
-            
+
             csv_data = results_df.to_csv(index=False).encode("utf-8")
             st.download_button(
                 "📥 Download Results (CSV)",
                 data=csv_data,
                 file_name=f"assessment_results_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv"
+                mime="text/csv",
             )
 
 # ---------------------------------------------------------
@@ -694,37 +932,43 @@ if st.session_state.user["role"] == "admin":
 # ---------------------------------------------------------
 else:
     user = st.session_state.user
-    st.markdown(f"""
+    st.markdown(
+        f"""
     <div class="hero-card">
         <h2>👋 Welcome, {user['full_name']}!</h2>
         <p>Roll No: <b>{user['student_no']}</b> | Email: <b>{user['email']}</b></p>
     </div>
-    """, unsafe_allow_html=True)
-    
-    # Active Test Taking Mode
+    """,
+        unsafe_allow_html=True,
+    )
+
     if st.session_state.active_test:
         test = st.session_state.active_test
         questions = json.loads(test["questions_json"])
-        
+
         st.subheader(f"📝 Taking Test: {test['title']}")
-        st.caption(f"Category: {test['category_name']} | Passing Percentage: {test['pass_percentage']}% | Total Questions: {len(questions)}")
+        st.caption(
+            f"Category: {test['category_name']} | Passing Percentage: {test['pass_percentage']}% | Total Questions: {len(questions)}"
+        )
         st.info(test["description"])
-        
+
         with st.form("exam_form"):
             user_answers = []
             for idx, q in enumerate(questions):
-                st.markdown(f'<div class="question-box"><b>Q{idx+1}. {q["question"]}</b></div>', unsafe_allow_html=True)
+                st.markdown(
+                    f'<div class="question-box"><b>Q{idx+1}. {q["question"]}</b></div>', unsafe_allow_html=True
+                )
                 choice = st.radio(
                     f"Select answer for Q{idx+1}",
                     options=q["options"],
                     index=None,
                     key=f"q_{idx}",
-                    label_visibility="collapsed"
+                    label_visibility="collapsed",
                 )
                 user_answers.append(choice)
-            
+
             submit_exam = st.form_submit_button("✅ Submit Assessment", type="primary", use_container_width=True)
-            
+
             if submit_exam:
                 score = 0
                 for idx, q in enumerate(questions):
@@ -735,61 +979,103 @@ else:
                 pct = (score / total) * 100
                 status = "PASS" if pct >= test["pass_percentage"] else "FAIL"
                 now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                
+
                 conn = get_conn()
-                conn.execute("""
+                conn.execute(
+                    """
                     INSERT INTO results (student_id, student_no, test_id, test_title, category_name, score, total_questions, percentage, status, answers_json, submitted_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (user["id"], user["student_no"], test["id"], test["title"], test["category_name"], score, total, pct, status, json.dumps(user_answers), now_str))
+                """,
+                    (
+                        user["id"],
+                        user["student_no"],
+                        test["id"],
+                        test["title"],
+                        test["category_name"],
+                        score,
+                        total,
+                        pct,
+                        status,
+                        json.dumps(user_answers),
+                        now_str,
+                    ),
+                )
                 conn.commit()
                 conn.close()
-                
+
                 pdf_bytes = generate_result_pdf(
-                    user["full_name"], user["student_no"], user["email"],
-                    test["title"], test["category_name"], score, total, pct, status, now_str
+                    user["full_name"],
+                    user["student_no"],
+                    user["email"],
+                    test["title"],
+                    test["category_name"],
+                    score,
+                    total,
+                    pct,
+                    status,
+                    now_str,
                 )
-                
-                # Attempt Email Dispatch if configured in secrets/session
-                smtp_cfg = st.session_state.get("smtp_config", {
-                    "server": "smtp.gmail.com", "port": 587,
-                    "email": default_smtp_email, "password": default_smtp_pass
-                })
+
+                smtp_cfg = st.session_state.get(
+                    "smtp_config",
+                    {
+                        "server": "smtp.gmail.com",
+                        "port": 587,
+                        "email": default_smtp_email,
+                        "password": default_smtp_pass,
+                    },
+                )
                 email_sent = False
                 if smtp_cfg.get("email") and smtp_cfg.get("password"):
                     try:
                         send_result_email(
-                            smtp_cfg["server"], smtp_cfg["port"], smtp_cfg["email"], smtp_cfg["password"],
-                            user["email"], user["full_name"], test["title"], pct, status, pdf_bytes
+                            smtp_cfg["server"],
+                            smtp_cfg["port"],
+                            smtp_cfg["email"],
+                            smtp_cfg["password"],
+                            user["email"],
+                            user["full_name"],
+                            test["title"],
+                            pct,
+                            status,
+                            pdf_bytes,
                         )
                         email_sent = True
                     except Exception as e:
                         st.warning(f"Result saved, but email could not be sent: {e}")
-                
+
                 st.session_state.last_result = {
-                    "title": test["title"], "score": score, "total": total,
-                    "pct": pct, "status": status, "pdf": pdf_bytes, "email_sent": email_sent
+                    "title": test["title"],
+                    "score": score,
+                    "total": total,
+                    "pct": pct,
+                    "status": status,
+                    "pdf": pdf_bytes,
+                    "email_sent": email_sent,
                 }
                 st.session_state.active_test = None
                 st.rerun()
-        
+
         if st.button("← Cancel & Return to Dashboard"):
             st.session_state.active_test = None
             st.rerun()
-    
+
     else:
-        # Show immediate result card banner if just finished a test
         if "last_result" in st.session_state:
             res = st.session_state.last_result
             banner_cls = "result-banner-pass" if res["status"] == "PASS" else "result-banner-fail"
-            st.markdown(f"""
+            st.markdown(
+                f"""
             <div class="{banner_cls}">
                 <h2>🎉 Test Completed: {res['title']}</h2>
                 <h3>Score: {res['score']} / {res['total']} ({res['pct']:.1f}%) — {res['status']}</h3>
             </div>
-            """, unsafe_allow_html=True)
+            """,
+                unsafe_allow_html=True,
+            )
             if res["email_sent"]:
                 st.success(f"📧 Your official Result Card has been emailed to **{user['email']}**!")
-            
+
             rc1, rc2 = st.columns([1, 1])
             with rc1:
                 st.download_button(
@@ -798,7 +1084,7 @@ else:
                     file_name=f"Result_Card_{user['student_no']}.pdf",
                     mime="application/pdf",
                     type="primary",
-                    use_container_width=True
+                    use_container_width=True,
                 )
             with rc2:
                 if st.button("Dismiss Banner", use_container_width=True):
@@ -807,16 +1093,19 @@ else:
             st.divider()
 
         st_tabs = st.tabs(["📚 Available Tests", "🏆 My Results & Result Cards"])
-        
+
         with st_tabs[0]:
             conn = get_conn()
-            avail_df = pd.read_sql("""
+            avail_df = pd.read_sql(
+                """
                 SELECT t.id, t.title, COALESCE(c.name, 'General') as category_name, t.description, t.pass_percentage, t.questions_json
                 FROM tests t LEFT JOIN categories c ON t.category_id = c.id
                 ORDER BY t.id DESC
-            """, conn)
+            """,
+                conn,
+            )
             conn.close()
-            
+
             if avail_df.empty:
                 st.info("No tests have been published yet. Check back later!")
             else:
@@ -824,42 +1113,55 @@ else:
                 filt = st.selectbox("Filter by Category", categories)
                 if filt != "All":
                     avail_df = avail_df[avail_df["category_name"] == filt]
-                
+
                 for _, row in avail_df.iterrows():
                     with st.container(border=True):
                         c1, c2 = st.columns([3, 1])
                         with c1:
                             st.markdown(f"### {row['title']}")
-                            st.caption(f"Category: **{row['category_name']}** | Passing: **{row['pass_percentage']}%** | Questions: **{len(json.loads(row['questions_json']))}**")
+                            st.caption(
+                                f"Category: **{row['category_name']}** | Passing: **{row['pass_percentage']}%** | Questions: **{len(json.loads(row['questions_json']))}**"
+                            )
                             st.write(row["description"])
                         with c2:
                             st.write("")
                             if st.button("Start Test ▶️", key=f"start_{row['id']}", type="primary", use_container_width=True):
                                 st.session_state.active_test = row.to_dict()
                                 st.rerun()
-        
+
         with st_tabs[1]:
             conn = get_conn()
-            my_res = pd.read_sql("""
+            my_res = pd.read_sql(
+                """
                 SELECT test_title, category_name, score, total_questions, percentage, status, submitted_at
                 FROM results WHERE student_id = ? ORDER BY submitted_at DESC
-            """, conn, params=(user["id"],))
+            """,
+                conn,
+                params=(user["id"],),
+            )
             conn.close()
-            
+
             if my_res.empty:
                 st.info("You haven't attempted any tests yet.")
             else:
                 st.dataframe(my_res, use_container_width=True, hide_index=True)
                 for idx, r in my_res.iterrows():
                     pdf_b = generate_result_pdf(
-                        user["full_name"], user["student_no"], user["email"],
-                        r["test_title"], r["category_name"], r["score"], r["total_questions"],
-                        r["percentage"], r["status"], r["submitted_at"]
+                        user["full_name"],
+                        user["student_no"],
+                        user["email"],
+                        r["test_title"],
+                        r["category_name"],
+                        r["score"],
+                        r["total_questions"],
+                        r["percentage"],
+                        r["status"],
+                        r["submitted_at"],
                     )
                     st.download_button(
                         f"📄 Download Result Card: {r['test_title']} ({r['submitted_at'][:10]})",
                         data=pdf_b,
                         file_name=f"Result_{user['student_no']}_{idx}.pdf",
                         mime="application/pdf",
-                        key=f"dl_{idx}"
+                        key=f"dl_{idx}",
                     )
